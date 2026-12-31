@@ -24,18 +24,40 @@ on:
 jobs:
   version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     outputs:
       version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
     steps:
       - uses: actions/checkout@v5
       - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ github.repository_owner }}/meetup-site-app
         run: |
           set -euo pipefail
           v="$(sed -n 's/^version:[[:space:]]*//p' Chart.yaml | head -1 | tr -d "\"' ")"
           # An empty version would silently restore the ref-derived tags this exists to replace.
           [ -n "$v" ] || { echo "::error::Chart.yaml declares no version; the image has nothing to be tagged with"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "::notice::publishing meetup-site-app:$v, from Chart.yaml"
+          # A version is published once. Any change to Chart.yaml (an icon, a description) starts this workflow,
+          # and a rebuild pushed under a version that is already out would change what that version is for
+          # everyone who pulls it later. So the image is still built, to check it, but pushed only when the
+          # registry has no image under this version yet. Anything but a clear yes or no stops the run.
+          image="$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $(printf '%s' "$GH_TOKEN" | base64 -w0)" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/$image/manifests/$v")"
+          case "$code" in
+            200) echo "publish=false" >> "$GITHUB_OUTPUT"
+                 echo "::notice::ghcr.io/$image:$v is already published; building it without pushing. Raise the version in Chart.yaml to publish a new image." ;;
+            404) echo "publish=true" >> "$GITHUB_OUTPUT"
+                 echo "::notice::publishing ghcr.io/$image:$v, from Chart.yaml" ;;
+            *)   echo "::error::ghcr.io answered HTTP $code for $image:$v, so whether this version is already out is unknown"; exit 1 ;;
+          esac
 
   image:
     needs: version
@@ -46,4 +68,4 @@ jobs:
     with:
       modules: '[{"mod":"meetup-site-app","context":"app"}]'
       version: ${{ needs.version.outputs.version }}
-      push: ${{ github.event_name != 'pull_request' }}
+      push: ${{ github.event_name != 'pull_request' && needs.version.outputs.publish == 'true' }}
